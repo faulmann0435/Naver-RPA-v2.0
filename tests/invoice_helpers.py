@@ -112,3 +112,29 @@ def booking_row(tracking: str | None, name: str | None = "홍길동", **over) ->
 
 def booking_xlsx(*rows: dict) -> bytes:
     return _workbook_bytes("Sheet1", [BOOKING_COLUMNS] + [[r.get(c) for c in BOOKING_COLUMNS] for r in rows])
+
+
+DETAIL_TOP = ["순번", "운송장번호", "배송상태", "보내는분", None, None, "받는분", None, None, None, None, None,
+              "수량", "품목명"]
+DETAIL_SUB = [None, None, None, "이름", "연락처", "주소", "이름", "연락처", "안심번호", "휴대폰번호", "우편번호", "주소",
+              None, None]
+
+
+def detail_row(tracking: str | None, name: str | None = "홍길동", **over) -> dict:
+    """A 한진 상세내역 row: phones and the address tail hidden with '*' as the export does."""
+    row = {"순번": "1", "운송장번호": tracking, "배송상태": "미출고", "보내는분이름": "최고다농수*",
+           "보내는분연락처": "033000****", "보내는분주소": "강원특별자치도 속초시", "받는분이름": name,
+           "받는분연락처": "0100000****", "받는분안심번호": "05000000****", "받는분휴대폰번호": None,
+           "받는분우편번호": "08239", "받는분주소": "서울특별시 가나구 다라로 1 (**", "수량": "1",
+           "품목명": "고급형 과메기 5미 10쪽"}
+    return {**row, **over}
+
+
+def detail_xlsx(*rows: dict) -> bytes:
+    """Like the export: group labels over sub-labels, then the rows."""
+    keys = []
+    group = ""
+    for top, sub in zip(DETAIL_TOP, DETAIL_SUB, strict=True):
+        group = top or group
+        keys.append(group + sub if sub else top)
+    return _workbook_bytes("상세내역", [DETAIL_TOP, DETAIL_SUB] + [[r.get(k) for k in keys] for r in rows])
