@@ -44,3 +44,15 @@ def test_real_booking_form_is_read_as_hanjin_and_skips_the_stray_mark():
     assert len(invoices) == 10 and all(i.tracking.isdigit() and len(i.tracking) == 12 for i in invoices)
     assert all(i.name and len(i.zip_code) == 5 and i.address for i in invoices)
     assert {i.carrier for i in invoices} == {"한진택배"}
+
+
+DETAIL_EXPORT = REAL_DIR / "고급형 과메기 송장번호 양식.xlsx"
+
+
+@pytest.mark.skipif(not DETAIL_EXPORT.exists(), reason="real detail export not present")
+def test_real_detail_export_is_read_as_hanjin_with_hidden_digits():
+    invoices = read_invoice_file(DETAIL_EXPORT.read_bytes())
+    assert len(invoices) == 15 and all(i.tracking.isdigit() and len(i.tracking) == 12 for i in invoices)
+    assert all(i.name and len(i.zip_code) == 5 and i.address and i.masked for i in invoices)
+    assert all("*" in i.phone or "*" in i.mobile for i in invoices)
+    assert {i.carrier for i in invoices} == {"한진택배"}

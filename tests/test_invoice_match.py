@@ -293,3 +293,65 @@ def test_booking_form_skips_stray_marks_and_reports_missing_tracking():
 def test_booking_form_without_address_column_is_refused():
     with pytest.raises(ValueError, match="받는분주소"):
         read_invoice_file(hanjin_xlsx(hanjin_row(1, "1"), columns=["받는분성명", "받는분전화번호", "받는분우편번호", "운송장번호"]))
+
+
+def _detail(order_rows, detail_rows):
+    from tests.invoice_helpers import detail_xlsx
+    return match_invoices(normalize_orders(orders(*order_rows)), read_invoice_file(detail_xlsx(*detail_rows)))
+
+
+def test_detail_export_joins_its_two_header_rows_and_reads_the_recipient():
+    from tests.invoice_helpers import detail_row, detail_xlsx
+    invoices = read_invoice_file(detail_xlsx(detail_row("4639-0000-0001"), detail_row("4639-0000-0002", "김철수")))
+    assert [(i.tracking, i.name, i.zip_code, i.carrier) for i in invoices] == [
+        ("463900000001", "홍길동", "08239", "한진택배"), ("463900000002", "김철수", "08239", "한진택배")]
+    assert invoices[0].phone == "0100000****" and invoices[0].masked and invoices[0].seq == "3"
+
+
+def test_detail_export_matches_through_hidden_phone_digits_and_address_start():
+    from tests.invoice_helpers import detail_row
+    result = _detail([order_row("1", 수취인연락처1="010-0000-1234")], [detail_row("111")])
+    assert [(a.tracking, a.status) for a in result.matched()] == [("111", "MATCHED")]
+
+
+def test_detail_export_address_cut_without_mark_still_matches_by_its_start():
+    from tests.invoice_helpers import detail_row
+    result = _detail([order_row("1")], [detail_row("111", 받는분주소="서울특별시 가나구 다라로 1")])
+    assert result.matched()[0].status == "MATCHED"
+
+
+def test_detail_export_other_visible_phone_digits_need_check():
+    from tests.invoice_helpers import detail_row
+    result = _detail([order_row("1", 수취인연락처1="010-9999-1234")], [detail_row("111")])
+    assert [(a.status, a.reason, a.includable) for a in result.assignments] == [("NEEDS_CHECK", "전화번호 다름", True)]
+
+
+def test_detail_export_other_address_start_needs_check():
+    from tests.invoice_helpers import detail_row
+    result = _detail([order_row("1")], [detail_row("111", 받는분주소="부산광역시 가나구 다라로 1 **")])
+    assert [(a.status, a.reason) for a in result.assignments] == [("NEEDS_CHECK", "주소 다름")]
+
+
+def test_detail_export_safe_number_with_hidden_digits_matches():
+    from tests.invoice_helpers import detail_row
+    result = _detail([order_row("1", 수취인연락처1="0500-0000-5678")],
+                     [detail_row("111", 받는분연락처=None)])
+    assert result.matched()[0].status == "MATCHED"
+
+
+def test_detail_export_namesake_with_other_zip_is_not_a_candidate():
+    from tests.invoice_helpers import detail_row
+    result = _detail([order_row("1")], [detail_row("111", 받는분우편번호="12345")])
+    assert result.assignments == () and len(result.invoices_without_order) == 1
+
+
+def test_detail_export_row_without_tracking_is_reported():
+    from tests.invoice_helpers import detail_row
+    result = _detail([order_row("1")], [detail_row(None)])
+    assert [i.name for i in result.invoices_without_tracking] == ["홍길동"]
+
+
+def test_fully_hidden_phone_never_matches():
+    from tests.invoice_helpers import detail_row
+    result = _detail([order_row("1")], [detail_row("111", 받는분연락처="***********", 받는분안심번호=None)])
+    assert [(a.status, a.reason) for a in result.assignments] == [("NEEDS_CHECK", "전화번호 다름")]

@@ -1,9 +1,10 @@
 """송장 매칭: match the courier's tracking-number file (한진 송장파일) to the Naver order rows.
 
 Pure functions, no I/O beyond parsing xlsx/xls bytes. Streamlit and the Telegram bot share this core.
-Four tracking-file layouts are read: the 한진 file, the 한진 booking form a supplier sent back with the
-운송장번호 filled in (받는분성명 / 받는분우편번호 ...), a purchase order a supplier sent back with a
-한진택배 column, and a supplier's shipping list (택배사 / 운송장번호 / 이름 / 연락처) that mixes couriers.
+Five tracking-file layouts are read: the 한진 file, the 한진 booking form a supplier sent back with the
+운송장번호 filled in (받는분성명 / 받는분우편번호 ...), the 한진 상세내역 export (two header rows: 받는분 over
+이름 / 우편번호 / 주소, phones and address tails hidden with '*'), a purchase order a supplier sent back
+with a 한진택배 column, and a supplier's shipping list (택배사 / 운송장번호 / 이름 / 연락처) that mixes couriers.
 
     read_invoice_file(bytes)   -> list[Invoice]        one per box
     read_order_export(bytes)   -> DataFrame            the Naver order export (decrypt before)
@@ -48,6 +49,12 @@ HANJIN_REQUIRED = ("받으시는 분", "받는분우편번호", "받는분총주
 # The 한진 booking form (예약구분 / 집하예정일 / 받는분성명 ...) a supplier sent back with the 운송장번호 column filled.
 BOOKING_NAME, BOOKING_ADDRESS = "받는분성명", "받는분주소(전체, 분할)"
 BOOKING_REQUIRED = (BOOKING_NAME, "받는분전화번호", "받는분우편번호", BOOKING_ADDRESS)
+# The 한진 상세내역 export: group labels (보내는분 / 받는분) above sub-labels (이름 / 연락처 / 우편번호 / 주소 ...);
+# the two rows are joined into one name per column ('받는분' + '이름' -> '받는분이름').
+DETAIL_GROUP, DETAIL_SUB = "받는분", "이름"
+DETAIL_NAME, DETAIL_ZIP, DETAIL_ADDRESS = "받는분이름", "받는분우편번호", "받는분주소"
+DETAIL_REQUIRED = (DETAIL_NAME, DETAIL_ZIP, DETAIL_ADDRESS)
+MASK = "*"
 # Courier names as suppliers write them -> (name Naver's 엑셀 일괄발송 expects, Commerce API code).
 # Codes from Naver's delivery-company list (LOGEN was merged into KGB).
 _HANJIN = (CARRIER_NAME, "HANJIN")
@@ -84,6 +91,7 @@ class Invoice:
     item_name: str
     mobile: str = ""
     carrier: str = CARRIER_NAME  # Naver's name for the courier
+    masked: bool = False  # the address is cut short / hidden with '*': compared by its visible start only
 
 
 @dataclass(frozen=True)
@@ -247,6 +255,9 @@ def read_invoice_file(data: bytes) -> list[Invoice]:
             return _read_rows(rows, tracking_at, LIST_REQUIRED, _list_invoice)
         if BOOKING_NAME in header:
             return _read_rows(rows, tracking_at, BOOKING_REQUIRED, _booking_invoice)
+        if _is_two_row_header(rows, tracking_at):
+            joined = _join_header_rows(rows[tracking_at], rows[tracking_at + 1])
+            return _read_rows(rows, tracking_at, DETAIL_REQUIRED, _detail_invoice, joined)
         return _read_rows(rows, tracking_at, HANJIN_REQUIRED, _hanjin_invoice)
     returned_at = _find_header(rows, RETURNED_TRACKING)
     if returned_at is not None and RETURNED_NAME in [_text(c) for c in rows[returned_at]]:
@@ -255,13 +266,36 @@ def read_invoice_file(data: bytes) -> list[Invoice]:
                      "'한진택배' 열에 송장번호를 적은 발주서를 보내 주세요.")
 
 
-def _read_rows(rows: list[tuple], header_at: int, required: tuple[str, ...], make) -> list[Invoice]:
-    header = [_text(c) for c in rows[header_at]]
+def _is_two_row_header(rows: list[tuple], header_at: int) -> bool:
+    """The 상세내역 export: '받는분' in the header row and '이름' in the row under it."""
+    if header_at + 1 >= len(rows):
+        return False
+    return (DETAIL_GROUP in [_text(c) for c in rows[header_at]]
+            and DETAIL_SUB in [_text(c) for c in rows[header_at + 1]])
+
+
+def _join_header_rows(top: tuple, sub: tuple) -> list[str]:
+    """One name per column: a group label (merged over several columns) + the sub-label under it."""
+    names: list[str] = []
+    group = ""
+    for position in range(max(len(top), len(sub))):
+        label = _text(top[position]) if position < len(top) else ""
+        under = _text(sub[position]) if position < len(sub) else ""
+        group = label or group
+        names.append(group + under if under else label)
+    return names
+
+
+def _read_rows(rows: list[tuple], header_at: int, required: tuple[str, ...], make,
+               joined_header: list[str] | None = None) -> list[Invoice]:
+    """Rows under the header; with joined_header the header spans two rows and data starts after both."""
+    header = joined_header or [_text(c) for c in rows[header_at]]
     missing = [c for c in required if c not in header]
     if missing:
         raise ValueError(f"송장 파일에 필요한 열이 없습니다: {', '.join(missing)}")
+    first = header_at + (2 if joined_header else 1)
     invoices = []
-    for line_no, row in enumerate(rows[header_at + 1:], start=header_at + 2):
+    for line_no, row in enumerate(rows[first:], start=first + 1):
         cells = dict(zip(header, row, strict=False))
         invoice = make(cells, line_no) if any(_text(v) for v in cells.values()) else None
         if invoice is not None:
@@ -287,6 +321,18 @@ def _booking_invoice(cells: dict, line_no: int) -> Invoice | None:
         phone=_text(cells.get("받는분전화번호")), mobile=_text(cells.get("받는분기타연락처")),
         zip_code=norm_zip(cells.get("받는분우편번호")), address=_text(cells.get(BOOKING_ADDRESS)),
         item_name=_text(cells.get("품목명")))
+
+
+def _detail_invoice(cells: dict, line_no: int) -> Invoice | None:
+    """A 상세내역 row. Its 순번 restarts per print batch, so the Excel line number is used instead."""
+    if not (_text(cells.get(DETAIL_NAME)) or _text(cells.get(HANJIN_TRACKING))):
+        return None  # a totals or note line
+    return Invoice(
+        seq=str(line_no), tracking=norm_tracking(cells.get(HANJIN_TRACKING)), name=_text(cells.get(DETAIL_NAME)),
+        phone=_text(cells.get("받는분연락처")),
+        mobile=_text(cells.get("받는분휴대폰번호")) or _text(cells.get("받는분안심번호")),
+        zip_code=norm_zip(cells.get(DETAIL_ZIP)), address=_text(cells.get(DETAIL_ADDRESS)),
+        item_name=_text(cells.get("품목명")), masked=True)
 
 
 def _returned_invoice(cells: dict, line_no: int) -> Invoice:
@@ -371,11 +417,30 @@ def _group(rows: list[dict]) -> _Group:
         item_text=" ".join(_text(r.get(c)) for r in rows for c in (COL_ITEM, COL_OPTION)))
 
 
+def _phone_fits(written: str, phones: frozenset[str]) -> bool:
+    """A phone from the file equals one of the order's; '*' (hidden digits) stands for any one digit."""
+    pattern = re.sub(rf"[^\d{re.escape(MASK)}]", "", written)
+    if not pattern.strip(MASK):
+        return False
+    if MASK not in pattern:
+        return pattern in phones
+    shape = re.compile("".join(r"\d" if c == MASK else c for c in pattern))
+    return any(shape.fullmatch(p) for p in phones)
+
+
+def _address_fits(group: _Group, invoice: Invoice) -> bool:
+    if not invoice.address:
+        return True
+    if invoice.masked:  # only the start is shown: it must be where the order's address starts
+        visible = norm_order_address(invoice.address.split(MASK, 1)[0])
+        return bool(visible) and group.address.startswith(visible)
+    return norm_invoice_address(invoice.address) == group.address
+
+
 def _mismatch(group: _Group, invoice: Invoice) -> tuple[bool, bool]:
     """(phone_ok, address_ok)"""
-    phones = {norm_phone(invoice.phone), norm_phone(invoice.mobile)} - {""}
-    address_ok = not invoice.address or norm_invoice_address(invoice.address) == group.address
-    return bool(phones & group.phones), address_ok
+    phone_ok = any(_phone_fits(p, group.phones) for p in (invoice.phone, invoice.mobile) if p)
+    return phone_ok, _address_fits(group, invoice)
 
 
 def _is_candidate(group: _Group, invoice: Invoice) -> bool:
